@@ -7,6 +7,19 @@ from pathlib import Path
 
 from .config import RAIZ
 
+CONTRATACOES_COLUMNS = {
+    "id_pncp", "orgao", "cnpj_orgao", "ano_compra", "sequencial", "uf",
+    "municipio", "modalidade", "modalidade_id", "objeto", "valor_estimado",
+    "data_publicacao", "data_abertura", "data_encerramento_propostas",
+    "exclusivo_mei_epp", "propostas_abertas", "url_oficial",
+    "url_sistema_origem", "status_validacao", "motivo_validacao",
+    "raw_json", "coletado_em",
+}
+ALLOWED_TABLES = {
+    "contratacoes", "anexos", "analises", "assinantes", "envios",
+    "leads", "metricas_semana", "triagens",
+}
+
 DDL = """
 CREATE TABLE IF NOT EXISTS contratacoes (
   id_pncp                    TEXT PRIMARY KEY,
@@ -128,9 +141,15 @@ def caminho_padrao() -> Path:
 def conectar(caminho: str | Path | None = None) -> sqlite3.Connection:
     p = Path(caminho) if caminho else caminho_padrao()
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p))
+    conn = sqlite3.connect(str(p), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 5000")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        # Some platforms/filesystems do not support POSIX permission bits.
+        pass
     return conn
 
 
@@ -140,20 +159,40 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 
 def upsert_contratacao(conn: sqlite3.Connection, row: dict) -> bool:
-    """Insere ou atualiza. Devolve True se o registro é NOVO (não existia)."""
-    cur = conn.execute("SELECT 1 FROM contratacoes WHERE id_pncp = ?", (row["id_pncp"],))
+    """Insere ou atualiza usando exclusivamente colunas conhecidas do schema."""
+    if not isinstance(row, dict):
+        raise TypeError("row deve ser um dicionário.")
+    if not row.get("id_pncp") or not isinstance(row["id_pncp"], str):
+        raise ValueError("id_pncp é obrigatório e deve ser texto.")
+    invalid = set(row) - CONTRATACOES_COLUMNS
+    if invalid:
+        raise ValueError(f"Colunas não permitidas: {', '.join(sorted(map(str, invalid)))}")
+
+    cols = list(row)
+    cur = conn.execute(
+        "SELECT 1 FROM contratacoes WHERE id_pncp = ?",
+        (row["id_pncp"],),
+    )
     novo = cur.fetchone() is None
-    cols = list(row.keys())
     placeholders = ",".join("?" for _ in cols)
-    atualiza = ",".join(f"{c}=excluded.{c}" for c in cols if c != "id_pncp")
+    if len(cols) == 1:
+        conflict = "ON CONFLICT(id_pncp) DO NOTHING"
+    else:
+        atualiza = ",".join(
+            f"{column}=excluded.{column}" for column in cols if column != "id_pncp"
+        )
+        conflict = f"ON CONFLICT(id_pncp) DO UPDATE SET {atualiza}"
     sql = (
         f"INSERT INTO contratacoes ({','.join(cols)}) VALUES ({placeholders}) "
-        f"ON CONFLICT(id_pncp) DO UPDATE SET {atualiza}"
+        f"{conflict}"
     )
-    conn.execute(sql, [row[c] for c in cols])
+    conn.execute(sql, [row[column] for column in cols])
     conn.commit()
     return novo
 
 
 def contar(conn: sqlite3.Connection, tabela: str = "contratacoes") -> int:
+    """Conta registros somente em tabelas internas previamente autorizadas."""
+    if tabela not in ALLOWED_TABLES:
+        raise ValueError(f"Tabela não permitida: {tabela}")
     return conn.execute(f"SELECT COUNT(*) FROM {tabela}").fetchone()[0]
