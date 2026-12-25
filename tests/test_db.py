@@ -48,6 +48,17 @@ class TestDB(unittest.TestCase):
         init_db(self.conn)  # não deve falhar
         self.assertEqual(contar(self.conn), 0)
 
+    def test_rejeita_coluna_desconhecida_no_upsert(self):
+        row = linha()
+        row["id_pncp) VALUES ('injected'); DROP TABLE contratacoes; --"] = "x"
+        with self.assertRaises(ValueError):
+            upsert_contratacao(self.conn, row)
+        self.assertEqual(contar(self.conn), 0)
+
+    def test_rejeita_tabela_desconhecida_no_contar(self):
+        with self.assertRaises(ValueError):
+            contar(self.conn, "contratacoes WHERE 1=1")
+
 
 if __name__ == "__main__":
     unittest.main()
